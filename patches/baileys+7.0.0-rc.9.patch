@@ -1,0 +1,63 @@
+diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
+index f2e2e10..8b45e91 100644
+--- a/node_modules/baileys/lib/Socket/messages-recv.js
++++ b/node_modules/baileys/lib/Socket/messages-recv.js
+@@ -949,7 +949,8 @@ export const makeMessagesRecvSocket = (config) => {
+     const handleMessage = async (node) => {
+         if (shouldIgnoreJid(node.attrs.from) && node.attrs.from !== S_WHATSAPP_NET) {
+             logger.debug({ key: node.attrs.key }, 'ignored message');
+-            await sendMessageAck(node, NACK_REASONS.UnhandledError);
++            // A NACK on a status broadcast makes WhatsApp hold the delivery queue and reset the stream (Baileys PR #2918).
++            await sendMessageAck(node, isJidStatusBroadcast(node.attrs.from) ? undefined : NACK_REASONS.UnhandledError);
+             return;
+         }
+         const encNode = getBinaryNodeChild(node, 'enc');
+@@ -992,6 +993,11 @@ export const makeMessagesRecvSocket = (config) => {
+                         msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
+                         return sendMessageAck(node);
+                     }
++                    // A status that fails to decrypt is acked and dropped: a NACK holds the delivery queue (Baileys PR #2918).
++                    if (isJidStatusBroadcast(msg.key.remoteJid)) {
++                        logger.warn({ msgId: msg.key.id, remoteJid: msg.key.remoteJid }, 'status failed to decrypt; acking to drop it');
++                        return sendMessageAck(node);
++                    }
+                     const errorMessage = msg?.messageStubParameters?.[0] || '';
+                     const isPreKeyError = errorMessage.includes('PreKey');
+                     logger.debug(`[handleMessage] Attempting retry request for failed decryption`);
+@@ -1113,6 +1119,14 @@ export const makeMessagesRecvSocket = (config) => {
+         ev.emit('call', [call]);
+         await sendMessageAck(node);
+     };
++    const handleStatus = async (node) => {
++        try {
++            await sendMessageAck(node);
++        }
++        catch (error) {
++            onUnexpectedError(error, 'acking status stanza');
++        }
++    };
+     const handleBadAck = async ({ attrs }) => {
+         const key = { remoteJid: attrs.from, fromMe: true, id: attrs.id };
+         // WARNING: REFRAIN FROM ENABLING THIS FOR NOW. IT WILL CAUSE A LOOP
+@@ -1171,7 +1185,8 @@ export const makeMessagesRecvSocket = (config) => {
+             ['message', handleMessage],
+             ['call', handleCall],
+             ['receipt', handleReceipt],
+-            ['notification', handleNotification]
++            ['notification', handleNotification],
++            ['status', handleStatus]
+         ]);
+         const nodes = [];
+         let isProcessing = false;
+@@ -1220,6 +1235,11 @@ export const makeMessagesRecvSocket = (config) => {
+     ws.on('CB:notification', async (node) => {
+         await processNode('notification', node, 'handling notification', handleNotification);
+     });
++    // Contacts' statuses may arrive as a top-level <status> stanza; without an ack WhatsApp ends the stream
++    // ~50 minutes later with <stream:error><ack class="status"/> and redelivers it (Baileys PR #2918).
++    ws.on('CB:status', async (node) => {
++        await processNode('status', node, 'acking status stanza', handleStatus).catch((error) => onUnexpectedError(error, 'acking status stanza'));
++    });
+     ws.on('CB:ack,class:message', (node) => {
+         handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
+     });
